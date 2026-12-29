@@ -1,7 +1,7 @@
 use super::theme::UiTheme;
 use ratatui::prelude::*;
 
-/// Sleek single-line Unicode progress bar (`━━━━━━━───────────────`).
+/// `btop`-style segmented block progress meter (`■■■■■■■` filled + dim `■` track).
 /// Leaves background transparent so the terminal background shows through.
 #[derive(Debug, Clone, Copy)]
 pub struct LineGauge {
@@ -28,13 +28,18 @@ impl Widget for LineGauge {
         let y = area.top();
         let filled = (f64::from(area.width) * self.ratio).round() as u16;
         let fill_end = area.left().saturating_add(filled).min(area.right());
+        let fill_style = Style::default().fg(self.fill_color);
+        let track_style = Style::default()
+            .fg(self.track_color)
+            .add_modifier(Modifier::DIM);
 
         for x in area.left()..area.right() {
             if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
+                cell.set_symbol("■");
                 if x < fill_end {
-                    cell.set_symbol("━").set_fg(self.fill_color);
+                    cell.set_style(fill_style);
                 } else {
-                    cell.set_symbol("─").set_fg(self.track_color);
+                    cell.set_style(track_style);
                 }
             }
         }
@@ -201,19 +206,32 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, 10, 1));
         LineGauge::new(0.4, Color::Green, Color::Gray).render(Rect::new(0, 0, 10, 1), &mut buf);
         let rendered: String = (0..10).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(rendered, "━━━━──────");
+        assert_eq!(rendered, "■■■■■■■■■■");
+        for x in 0..4 {
+            assert_eq!(buf[(x, 0)].fg, Color::Green);
+            assert!(!buf[(x, 0)].modifier.contains(Modifier::DIM));
+        }
+        for x in 4..10 {
+            assert_eq!(buf[(x, 0)].fg, Color::Gray);
+            assert!(buf[(x, 0)].modifier.contains(Modifier::DIM));
+        }
 
         // Clamping out-of-bounds ratios
         let mut buf_clamped = Buffer::empty(Rect::new(0, 0, 5, 1));
         LineGauge::new(1.5, Color::Red, Color::Gray)
             .render(Rect::new(0, 0, 5, 1), &mut buf_clamped);
-        let full: String = (0..5).map(|x| buf_clamped[(x, 0)].symbol()).collect();
-        assert_eq!(full, "━━━━━");
+        for x in 0..5 {
+            assert_eq!(buf_clamped[(x, 0)].symbol(), "■");
+            assert_eq!(buf_clamped[(x, 0)].fg, Color::Red);
+        }
 
         LineGauge::new(-0.5, Color::Red, Color::Gray)
             .render(Rect::new(0, 0, 5, 1), &mut buf_clamped);
-        let empty: String = (0..5).map(|x| buf_clamped[(x, 0)].symbol()).collect();
-        assert_eq!(empty, "─────");
+        for x in 0..5 {
+            assert_eq!(buf_clamped[(x, 0)].symbol(), "■");
+            assert_eq!(buf_clamped[(x, 0)].fg, Color::Gray);
+            assert!(buf_clamped[(x, 0)].modifier.contains(Modifier::DIM));
+        }
     }
 
     #[test]

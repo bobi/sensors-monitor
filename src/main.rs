@@ -1,6 +1,6 @@
 use crate::cli::SmArgs;
+use anyhow::Result;
 use clap::Parser;
-use color_eyre::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
 use ratatui_themes::{Theme, ThemeName};
@@ -17,8 +17,6 @@ mod ui;
 const DEFAULT_THEME: ThemeName = ThemeName::TokyoNight;
 
 fn main() -> Result<()> {
-    color_eyre::install()?;
-
     let args = SmArgs::parse();
     let (config, config_warnings) = config::load_config(&args.config)?;
     let app = App::new(&args, config, config_warnings)?;

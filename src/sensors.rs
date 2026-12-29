@@ -394,7 +394,7 @@ fn parse_sensors_json(sensors_json: &Value, config: &SmConfig) -> SensorsData {
     output
 }
 
-fn get_sensors_data_from_file(path: &str, config: &SmConfig) -> color_eyre::Result<SensorsData> {
+fn get_sensors_data_from_file(path: &str, config: &SmConfig) -> anyhow::Result<SensorsData> {
     let content = std::fs::read_to_string(path)?;
     let data: Value = serde_json::from_str(&content)?;
     Ok(parse_sensors_json(&data, config))
@@ -650,7 +650,7 @@ impl SensorsReader {
     pub fn new(
         lm_sensors_config: Option<&str>,
         lm_sensors_json: Option<&str>,
-    ) -> color_eyre::Result<Self> {
+    ) -> anyhow::Result<Self> {
         if let Some(path) = lm_sensors_json {
             return Ok(Self {
                 backend: ReaderBackend::JsonFile(path.to_string()),
@@ -675,13 +675,13 @@ impl SensorsReader {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = lm_sensors_config;
-            color_eyre::eyre::bail!(
+            anyhow::bail!(
                 "Direct libsensors reading is only supported on Linux. Pass --lm-sensors-json (-j) to load a JSON fixture."
             );
         }
     }
 
-    pub fn read(&mut self, config: &SmConfig) -> color_eyre::Result<SensorsData> {
+    pub fn read(&mut self, config: &SmConfig) -> anyhow::Result<SensorsData> {
         match &mut self.backend {
             ReaderBackend::JsonFile(path) => get_sensors_data_from_file(path, config),
             #[cfg(target_os = "linux")]

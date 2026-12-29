@@ -408,7 +408,7 @@ fn read_from_libsensors(
     drive_cache: &mut crate::drive_state::DriveStateCache,
     config: &SmConfig,
 ) -> SensorsData {
-    use lm_sensors::{Value as LmValue, feature::Kind as FeatureKind};
+    use lm_sensors::{Value as LmValue, feature::Kind as FeatureKind, value::Kind as ValueKind};
     use std::collections::HashMap;
 
     let mut output = SensorsData::default();
@@ -423,6 +423,20 @@ fn read_from_libsensors(
         let chip_label = get_custom_chip_label(&chip_id, config);
         let chip_order = get_chip_order(&chip_id);
         let is_drive = matches!(chip_kind(&chip_id), ChipKind::DriveTemp);
+
+        // Query ATA power state before reading `drivetemp` sub-features so we never issue
+        // SMART/SCT commands to a drive that is already in standby.
+        let power_state = if is_drive {
+            let configured_device = config
+                .sensors
+                .get(&chip_id)
+                .and_then(|c| c.get("device"))
+                .map(String::as_str);
+            drive_cache.query(&chip_id, configured_device)
+        } else {
+            None
+        };
+        let is_standby = power_state == Some(DrivePowerState::Standby);
 
         for feature in chip.feature_iter() {
             let Some(kind) = feature.kind() else { continue };
@@ -449,17 +463,35 @@ fn read_from_libsensors(
                         high: None,
                         lowest: None,
                         highest: None,
-                        power_state: None,
+                        power_state,
                     };
-                    for sf in feature.sub_feature_iter() {
-                        match sf.value() {
-                            Ok(LmValue::TemperatureInput(v)) => entry.value = Some(v),
-                            Ok(LmValue::TemperatureMaximum(v)) if v <= DRIVE_TEMP_MAX_CAP => {
-                                entry.high = Some(v);
+                    if !is_standby {
+                        for sf in feature.sub_feature_iter() {
+                            match sf.kind() {
+                                Some(ValueKind::TemperatureInput) => {
+                                    if let Ok(LmValue::TemperatureInput(v)) = sf.value() {
+                                        entry.value = Some(v);
+                                    }
+                                }
+                                Some(ValueKind::TemperatureMaximum) => {
+                                    if let Ok(LmValue::TemperatureMaximum(v)) = sf.value()
+                                        && v <= DRIVE_TEMP_MAX_CAP
+                                    {
+                                        entry.high = Some(v);
+                                    }
+                                }
+                                Some(ValueKind::TemperatureLowest) => {
+                                    if let Ok(LmValue::TemperatureLowest(v)) = sf.value() {
+                                        entry.lowest = Some(v);
+                                    }
+                                }
+                                Some(ValueKind::TemperatureHighest) => {
+                                    if let Ok(LmValue::TemperatureHighest(v)) = sf.value() {
+                                        entry.highest = Some(v);
+                                    }
+                                }
+                                _ => {}
                             }
-                            Ok(LmValue::TemperatureLowest(v)) => entry.lowest = Some(v),
-                            Ok(LmValue::TemperatureHighest(v)) => entry.highest = Some(v),
-                            _ => {}
                         }
                     }
                     output.hdd_temps.push(entry);
@@ -475,14 +507,18 @@ fn read_from_libsensors(
                     };
                     let mut has_any = false;
                     for sf in feature.sub_feature_iter() {
-                        match sf.value() {
-                            Ok(LmValue::TemperatureInput(v)) => {
-                                entry.value = Some(v);
-                                has_any = true;
+                        match sf.kind() {
+                            Some(ValueKind::TemperatureInput) => {
+                                if let Ok(LmValue::TemperatureInput(v)) = sf.value() {
+                                    entry.value = Some(v);
+                                    has_any = true;
+                                }
                             }
-                            Ok(LmValue::TemperatureMaximum(v)) => {
-                                entry.high = Some(v);
-                                has_any = true;
+                            Some(ValueKind::TemperatureMaximum) => {
+                                if let Ok(LmValue::TemperatureMaximum(v)) = sf.value() {
+                                    entry.high = Some(v);
+                                    has_any = true;
+                                }
                             }
                             _ => {}
                         }
@@ -504,18 +540,24 @@ fn read_from_libsensors(
                     };
                     let mut has_any = false;
                     for sf in feature.sub_feature_iter() {
-                        match sf.value() {
-                            Ok(LmValue::FanInput(v)) => {
-                                entry.value = Some(v);
-                                has_any = true;
+                        match sf.kind() {
+                            Some(ValueKind::FanInput) => {
+                                if let Ok(LmValue::FanInput(v)) = sf.value() {
+                                    entry.value = Some(v);
+                                    has_any = true;
+                                }
                             }
-                            Ok(LmValue::FanMinimum(v)) => {
-                                entry.min = Some(v);
-                                has_any = true;
+                            Some(ValueKind::FanMinimum) => {
+                                if let Ok(LmValue::FanMinimum(v)) = sf.value() {
+                                    entry.min = Some(v);
+                                    has_any = true;
+                                }
                             }
-                            Ok(LmValue::FanAlarm(a)) => {
-                                entry.alarm = Some(a);
-                                has_any = true;
+                            Some(ValueKind::FanAlarm) => {
+                                if let Ok(LmValue::FanAlarm(a)) = sf.value() {
+                                    entry.alarm = Some(a);
+                                    has_any = true;
+                                }
                             }
                             _ => {}
                         }
@@ -530,7 +572,9 @@ fn read_from_libsensors(
                 FeatureKind::PulseWidthModulation => {
                     if let Some(ch) = raw_name.and_then(|n| extract_channel_index(n, "pwm")) {
                         for sf in feature.sub_feature_iter() {
-                            if let Ok(LmValue::PulseWidthModulationValue(v)) = sf.value() {
+                            if matches!(sf.kind(), Some(ValueKind::PulseWidthModulationValue))
+                                && let Ok(LmValue::PulseWidthModulationValue(v)) = sf.value()
+                            {
                                 pwm_map.insert((chip_id.clone(), ch), v.clamp(0.0, 100.0));
                                 break;
                             }
@@ -549,18 +593,24 @@ fn read_from_libsensors(
                     };
                     let mut has_any = false;
                     for sf in feature.sub_feature_iter() {
-                        match sf.value() {
-                            Ok(LmValue::VoltageInput(v)) => {
-                                entry.value = Some(v);
-                                has_any = true;
+                        match sf.kind() {
+                            Some(ValueKind::VoltageInput) => {
+                                if let Ok(LmValue::VoltageInput(v)) = sf.value() {
+                                    entry.value = Some(v);
+                                    has_any = true;
+                                }
                             }
-                            Ok(LmValue::VoltageMinimum(v)) => {
-                                entry.min = Some(v);
-                                has_any = true;
+                            Some(ValueKind::VoltageMinimum) => {
+                                if let Ok(LmValue::VoltageMinimum(v)) = sf.value() {
+                                    entry.min = Some(v);
+                                    has_any = true;
+                                }
                             }
-                            Ok(LmValue::VoltageMaximum(v)) => {
-                                entry.max = Some(v);
-                                has_any = true;
+                            Some(ValueKind::VoltageMaximum) => {
+                                if let Ok(LmValue::VoltageMaximum(v)) = sf.value() {
+                                    entry.max = Some(v);
+                                    has_any = true;
+                                }
                             }
                             _ => {}
                         }
@@ -583,30 +633,7 @@ fn read_from_libsensors(
     }
 
     sort_sensors_data(&mut output);
-    populate_drive_power_states(&mut output.hdd_temps, drive_cache, config);
     output
-}
-
-#[cfg(target_os = "linux")]
-fn populate_drive_power_states(
-    hdd_temps: &mut [HddTemp],
-    drive_cache: &mut crate::drive_state::DriveStateCache,
-    config: &SmConfig,
-) {
-    use std::collections::HashMap;
-
-    let mut per_tick: HashMap<String, Option<DrivePowerState>> = HashMap::new();
-    for hdd in hdd_temps {
-        let state = *per_tick.entry(hdd.chip_id.clone()).or_insert_with(|| {
-            let configured_device = config
-                .sensors
-                .get(&hdd.chip_id)
-                .and_then(|c| c.get("device"))
-                .map(String::as_str);
-            drive_cache.query(&hdd.chip_id, configured_device)
-        });
-        hdd.power_state = state;
-    }
 }
 
 // ── Public reader API ─────────────────────────────────────────────────────────

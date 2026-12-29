@@ -6,8 +6,8 @@ mod theme;
 
 use crate::metrics::MetricsSnapshot;
 use crate::sensors;
+use format::fmt_duration;
 use graph::BrailleGraph;
-use humantime::format_duration;
 use ratatui::{
     layout::Constraint::{Fill, Length},
     prelude::*,
@@ -325,7 +325,7 @@ impl<'a> SmUi<'a> {
             Span::styled(time_str, self.theme.label()),
             Span::styled(" │ ", self.theme.tree()),
             Span::styled("refresh: ", self.theme.dim()),
-            Span::styled(format_duration(self.refresh_rate).to_string(), self.theme.value()),
+            Span::styled(fmt_duration(self.refresh_rate), self.theme.value()),
         ]);
 
         let center_line = if let Some(err) = self.error {

@@ -18,7 +18,6 @@ config = { version = "0.15", default-features = false, features = ["ini"] }
 anyhow = "1.0"
 crossterm = "0.29"
 time-format = "1.2.4"
-humantime = "2.4.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

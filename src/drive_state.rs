@@ -14,8 +14,8 @@ impl DrivePowerState {
     pub const fn badge(self) -> &'static str {
         match self {
             Self::Active => "● ACT",
-            Self::Idle => "○ IDL",
-            Self::Standby => "◐ STB",
+            Self::Idle => "◐ IDL",
+            Self::Standby => "○ STB",
         }
     }
 }
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn power_state_badges_are_distinct() {
         assert_eq!(DrivePowerState::Active.badge(), "● ACT");
-        assert_eq!(DrivePowerState::Idle.badge(), "○ IDL");
-        assert_eq!(DrivePowerState::Standby.badge(), "◐ STB");
+        assert_eq!(DrivePowerState::Idle.badge(), "◐ IDL");
+        assert_eq!(DrivePowerState::Standby.badge(), "○ STB");
     }
 }

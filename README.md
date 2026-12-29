@@ -79,7 +79,7 @@ label = Seagate ST2000DM008
 
 ### Drive Power State (Linux)
 
-On Linux, `sensors-monitor` queries SATA drive power states (`● ACT`, `○ IDL`, `◐ STB`) directly via `SG_IO` / `HDIO_DRIVE_CMD` (`CHECK POWER MODE`, `0xE5`) without waking sleeping drives. To allow querying without running as `root`, grant `CAP_SYS_RAWIO` and `CAP_DAC_READ_SEARCH` to the binary:
+On Linux, `sensors-monitor` queries SATA drive power states (`● ACT`, `◐ IDL`, `○ STB`) directly via `SG_IO` / `HDIO_DRIVE_CMD` (`CHECK POWER MODE`, `0xE5`) without waking sleeping drives. To allow querying without running as `root`, grant `CAP_SYS_RAWIO` and `CAP_DAC_READ_SEARCH` to the binary:
 
 ```sh
 sudo setcap cap_sys_rawio,cap_dac_read_search+ep target/release/sensors-monitor

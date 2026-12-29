@@ -424,8 +424,6 @@ fn read_from_libsensors(
         let chip_order = get_chip_order(&chip_id);
         let is_drive = matches!(chip_kind(&chip_id), ChipKind::DriveTemp);
 
-        // Query ATA power state before reading `drivetemp` sub-features so we never issue
-        // SMART/SCT commands to a drive that is already in standby.
         let power_state = if is_drive {
             let configured_device = config
                 .sensors
@@ -436,7 +434,6 @@ fn read_from_libsensors(
         } else {
             None
         };
-        let is_standby = power_state == Some(DrivePowerState::Standby);
 
         for feature in chip.feature_iter() {
             let Some(kind) = feature.kind() else { continue };
@@ -465,33 +462,31 @@ fn read_from_libsensors(
                         highest: None,
                         power_state,
                     };
-                    if !is_standby {
-                        for sf in feature.sub_feature_iter() {
-                            match sf.kind() {
-                                Some(ValueKind::TemperatureInput) => {
-                                    if let Ok(LmValue::TemperatureInput(v)) = sf.value() {
-                                        entry.value = Some(v);
-                                    }
+                    for sf in feature.sub_feature_iter() {
+                        match sf.kind() {
+                            Some(ValueKind::TemperatureInput) => {
+                                if let Ok(LmValue::TemperatureInput(v)) = sf.value() {
+                                    entry.value = Some(v);
                                 }
-                                Some(ValueKind::TemperatureMaximum) => {
-                                    if let Ok(LmValue::TemperatureMaximum(v)) = sf.value()
-                                        && v <= DRIVE_TEMP_MAX_CAP
-                                    {
-                                        entry.high = Some(v);
-                                    }
-                                }
-                                Some(ValueKind::TemperatureLowest) => {
-                                    if let Ok(LmValue::TemperatureLowest(v)) = sf.value() {
-                                        entry.lowest = Some(v);
-                                    }
-                                }
-                                Some(ValueKind::TemperatureHighest) => {
-                                    if let Ok(LmValue::TemperatureHighest(v)) = sf.value() {
-                                        entry.highest = Some(v);
-                                    }
-                                }
-                                _ => {}
                             }
+                            Some(ValueKind::TemperatureMaximum) => {
+                                if let Ok(LmValue::TemperatureMaximum(v)) = sf.value()
+                                    && v <= DRIVE_TEMP_MAX_CAP
+                                {
+                                    entry.high = Some(v);
+                                }
+                            }
+                            Some(ValueKind::TemperatureLowest) => {
+                                if let Ok(LmValue::TemperatureLowest(v)) = sf.value() {
+                                    entry.lowest = Some(v);
+                                }
+                            }
+                            Some(ValueKind::TemperatureHighest) => {
+                                if let Ok(LmValue::TemperatureHighest(v)) = sf.value() {
+                                    entry.highest = Some(v);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     output.hdd_temps.push(entry);

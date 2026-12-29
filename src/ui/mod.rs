@@ -669,7 +669,7 @@ mod tests {
                     .map(|(x, y)| buf[(x, y)].symbol())
                     .collect();
                 assert!(text.contains("● ACT"));
-                assert!(text.contains("◐ STB"));
+                assert!(text.contains("○ STB"));
                 assert!(text.contains("—"));
                 if w == 140 {
                     assert!(text.contains("28.0%"));

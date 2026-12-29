@@ -1,15 +1,11 @@
 use crate::config::SmConfig;
-use color_eyre::eyre::bail;
-use serde::Deserialize;
+use crate::drive_state::DrivePowerState;
 use serde_json::{Map, Value};
-use std::io::ErrorKind;
-use std::process::Command;
 
-const NULL_DEVICE: &str = "/dev/null";
 // some drives report unrealistically high "max" values that would break the gauge scale
 const DRIVE_TEMP_MAX_CAP: f64 = 150.0;
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Temp {
     pub chip_id: String,
     pub chip_label: String,
@@ -19,7 +15,7 @@ pub struct Temp {
     pub high: Option<f64>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct HddTemp {
     pub chip_id: String,
     pub chip_label: String,
@@ -29,9 +25,10 @@ pub struct HddTemp {
     pub high: Option<f64>,
     pub lowest: Option<f64>,
     pub highest: Option<f64>,
+    pub power_state: Option<DrivePowerState>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Voltage {
     pub chip_id: String,
     pub chip_label: String,
@@ -42,7 +39,7 @@ pub struct Voltage {
     pub max: Option<f64>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct FanSpeed {
     pub chip_id: String,
     pub chip_label: String,
@@ -51,9 +48,10 @@ pub struct FanSpeed {
     pub value: Option<f64>,
     pub min: Option<f64>,
     pub alarm: Option<bool>,
+    pub pwm_pct: Option<f64>,
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SensorsData {
     pub volts: Vec<Voltage>,
     pub temps: Vec<Temp>,
@@ -62,15 +60,18 @@ pub struct SensorsData {
 }
 
 enum ChipKind {
-    CoreTemp,
+    CpuTemp,
     DriveTemp,
     Acpitz,
     Other,
 }
 
 fn chip_kind(chip_id: &str) -> ChipKind {
-    if chip_id.starts_with("coretemp-") {
-        ChipKind::CoreTemp
+    if chip_id.starts_with("coretemp-")
+        || chip_id.starts_with("k10temp-")
+        || chip_id.starts_with("zenpower-")
+    {
+        ChipKind::CpuTemp
     } else if chip_id.starts_with("drivetemp-") || chip_id.starts_with("nvme") {
         ChipKind::DriveTemp
     } else if chip_id.starts_with("acpitz-") {
@@ -82,7 +83,7 @@ fn chip_kind(chip_id: &str) -> ChipKind {
 
 fn get_chip_order(chip_id: &str) -> i32 {
     match chip_kind(chip_id) {
-        ChipKind::CoreTemp => 1,
+        ChipKind::CpuTemp => 1,
         ChipKind::DriveTemp => 2,
         ChipKind::Acpitz => 3,
         ChipKind::Other => i32::MAX,
@@ -98,13 +99,23 @@ fn get_custom_chip_label(chip_id: &str, config: &SmConfig) -> String {
         .unwrap_or_else(|| chip_id.to_string())
 }
 
-fn get_custom_sensor_label(chip_id: &str, sensor_id: &str, config: &SmConfig) -> String {
-    config
-        .sensors
-        .get(chip_id)
-        .and_then(|c| c.get(sensor_id))
-        .cloned()
-        .unwrap_or_else(|| sensor_id.to_string())
+fn get_custom_sensor_label(
+    chip_id: &str,
+    sensor_label: &str,
+    raw_sensor_id: Option<&str>,
+    config: &SmConfig,
+) -> String {
+    if let Some(chip_cfg) = config.sensors.get(chip_id) {
+        if let Some(custom) = chip_cfg.get(sensor_label) {
+            return custom.clone();
+        }
+        if let Some(raw_id) = raw_sensor_id
+            && let Some(custom) = chip_cfg.get(raw_id)
+        {
+            return custom.clone();
+        }
+    }
+    sensor_label.to_string()
 }
 
 fn is_chip_visible(chip_id: &str, config: &SmConfig) -> bool {
@@ -116,13 +127,40 @@ fn is_chip_visible(chip_id: &str, config: &SmConfig) -> bool {
         .unwrap_or(true)
 }
 
-fn is_sensor_visible(chip_id: &str, sensor_id: &str, config: &SmConfig) -> bool {
+fn is_sensor_visible(
+    chip_id: &str,
+    sensor_label: &str,
+    raw_sensor_id: Option<&str>,
+    config: &SmConfig,
+) -> bool {
     !config
         .sensors
         .get(chip_id)
         .and_then(|c| c.get("hidden_sensoers"))
-        .is_some_and(|hidden| hidden.split(',').any(|h| h == sensor_id))
+        .is_some_and(|hidden| {
+            hidden
+                .split(',')
+                .any(|h| h == sensor_label || raw_sensor_id.is_some_and(|r| h == r))
+        })
 }
+
+fn sort_sensors_data(output: &mut SensorsData) {
+    macro_rules! sort_by_chip {
+        ($v:expr) => {
+            $v.sort_by(|a, b| {
+                a.chip_order
+                    .cmp(&b.chip_order)
+                    .then_with(|| a.chip_id.cmp(&b.chip_id))
+            });
+        };
+    }
+    sort_by_chip!(output.temps);
+    sort_by_chip!(output.hdd_temps);
+    sort_by_chip!(output.volts);
+    sort_by_chip!(output.fans);
+}
+
+// ── JSON fixture backend (used with `-j` / `--lm-sensors-json` and tests) ─────
 
 fn parse_sensor_fields<T>(
     fields: &Map<String, Value>,
@@ -138,175 +176,659 @@ fn parse_sensor_fields<T>(
     entry
 }
 
-fn parse_temp_sensor(chip_id: &str, sensor_id: &str, fields: &Map<String, Value>, config: &SmConfig) -> Option<Temp> {
+fn parse_temp_sensor(
+    chip_id: &str,
+    sensor_id: &str,
+    fields: &Map<String, Value>,
+    config: &SmConfig,
+) -> Option<Temp> {
     parse_sensor_fields(
         fields,
         || Temp {
             chip_id: chip_id.to_string(),
             chip_label: get_custom_chip_label(chip_id, config),
-            sensor_label: get_custom_sensor_label(chip_id, sensor_id, config),
+            sensor_label: get_custom_sensor_label(chip_id, sensor_id, None, config),
             chip_order: get_chip_order(chip_id),
             value: None,
             high: None,
         },
         |e, name, v| {
-            if name.ends_with("_input") { e.value = Some(v); }
-            else if name.ends_with("_max") { e.high = Some(v); }
+            if name.ends_with("_input") {
+                e.value = Some(v);
+            } else if name.ends_with("_max") {
+                e.high = Some(v);
+            }
         },
     )
 }
 
-fn parse_hdd_sensor(chip_id: &str, sensor_id: &str, fields: &Map<String, Value>, config: &SmConfig) -> Option<HddTemp> {
+fn parse_hdd_sensor(
+    chip_id: &str,
+    sensor_id: &str,
+    fields: &Map<String, Value>,
+    config: &SmConfig,
+) -> Option<HddTemp> {
     parse_sensor_fields(
         fields,
         || HddTemp {
             chip_id: chip_id.to_string(),
             chip_label: get_custom_chip_label(chip_id, config),
-            sensor_label: get_custom_sensor_label(chip_id, sensor_id, config),
+            sensor_label: get_custom_sensor_label(chip_id, sensor_id, None, config),
             chip_order: get_chip_order(chip_id),
             value: None,
             high: None,
             lowest: None,
             highest: None,
+            power_state: None,
         },
         |e, name, v| {
-            if name.ends_with("_input") { e.value = Some(v); }
-            else if name.ends_with("_max") && v <= DRIVE_TEMP_MAX_CAP { e.high = Some(v); }
-            else if name.ends_with("_lowest") { e.lowest = Some(v); }
-            else if name.ends_with("_highest") { e.highest = Some(v); }
+            if name.ends_with("_input") {
+                e.value = Some(v);
+            } else if name.ends_with("_max") && v <= DRIVE_TEMP_MAX_CAP {
+                e.high = Some(v);
+            } else if name.ends_with("_lowest") {
+                e.lowest = Some(v);
+            } else if name.ends_with("_highest") {
+                e.highest = Some(v);
+            }
         },
     )
 }
 
-fn parse_fan_sensor(chip_id: &str, sensor_id: &str, fields: &Map<String, Value>, config: &SmConfig) -> Option<FanSpeed> {
-    parse_sensor_fields(
+fn extract_channel_index(name: &str, prefix: &str) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn parse_fan_sensor(
+    chip_id: &str,
+    sensor_id: &str,
+    fields: &Map<String, Value>,
+    config: &SmConfig,
+) -> Option<(FanSpeed, Option<u32>)> {
+    let mut channel: Option<u32> = None;
+    let fan = parse_sensor_fields(
         fields,
         || FanSpeed {
             chip_id: chip_id.to_string(),
             chip_label: get_custom_chip_label(chip_id, config),
-            sensor_label: get_custom_sensor_label(chip_id, sensor_id, config),
+            sensor_label: get_custom_sensor_label(chip_id, sensor_id, None, config),
             chip_order: get_chip_order(chip_id),
             value: None,
             min: None,
             alarm: None,
+            pwm_pct: None,
         },
         |e, name, v| {
-            if name.ends_with("_input") { e.value = Some(v); }
-            else if name.ends_with("_min") { e.min = Some(v); }
-            else if name.ends_with("_alarm") { e.alarm = Some(v != 0.0); }
+            if channel.is_none() {
+                channel = extract_channel_index(name, "fan");
+            }
+            if name.ends_with("_input") {
+                e.value = Some(v);
+            } else if name.ends_with("_min") {
+                e.min = Some(v);
+            } else if name.ends_with("_alarm") {
+                e.alarm = Some(v != 0.0);
+            }
         },
-    )
+    )?;
+    Some((fan, channel))
 }
 
-fn parse_volt_sensor(chip_id: &str, sensor_id: &str, fields: &Map<String, Value>, config: &SmConfig) -> Option<Voltage> {
+fn parse_pwm_field(fields: &Map<String, Value>) -> Option<(u32, f64)> {
+    for (name, value) in fields {
+        let Some(rest) = name.strip_prefix("pwm") else {
+            continue;
+        };
+        if !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let (Ok(ch), Some(v)) = (rest.parse::<u32>(), value.as_f64())
+        {
+            return Some((ch, v.clamp(0.0, 100.0)));
+        }
+    }
+    None
+}
+
+fn parse_volt_sensor(
+    chip_id: &str,
+    sensor_id: &str,
+    fields: &Map<String, Value>,
+    config: &SmConfig,
+) -> Option<Voltage> {
     parse_sensor_fields(
         fields,
         || Voltage {
             chip_id: chip_id.to_string(),
             chip_label: get_custom_chip_label(chip_id, config),
-            sensor_label: get_custom_sensor_label(chip_id, sensor_id, config),
+            sensor_label: get_custom_sensor_label(chip_id, sensor_id, None, config),
             chip_order: get_chip_order(chip_id),
             value: None,
             min: None,
             max: None,
         },
         |e, name, v| {
-            if name.ends_with("_input") { e.value = Some(v); }
-            else if name.ends_with("_min") { e.min = Some(v); }
-            else if name.ends_with("_max") { e.max = Some(v); }
+            if name.ends_with("_input") {
+                e.value = Some(v);
+            } else if name.ends_with("_min") {
+                e.min = Some(v);
+            } else if name.ends_with("_max") {
+                e.max = Some(v);
+            }
         },
     )
 }
 
 fn parse_sensors_json(sensors_json: &Value, config: &SmConfig) -> SensorsData {
+    use std::collections::HashMap;
+
     let mut output = SensorsData::default();
-    let Value::Object(sensors_json) = sensors_json else { return output };
+    let Value::Object(sensors_json) = sensors_json else {
+        return output;
+    };
+
+    let mut fan_channels: Vec<(usize, String, Option<u32>)> = Vec::new();
+    let mut pwm_map: HashMap<(String, u32), f64> = HashMap::new();
 
     for (chip_id, chip_data) in sensors_json {
         if !is_chip_visible(chip_id, config) {
             continue;
         }
-        let Value::Object(chip_data) = chip_data else { continue };
+        let Value::Object(chip_data) = chip_data else {
+            continue;
+        };
         let is_drive = matches!(chip_kind(chip_id), ChipKind::DriveTemp);
 
         for (sensor_id, sensor_values) in chip_data {
-            let Value::Object(fields) = sensor_values else { continue };
-            if !is_sensor_visible(chip_id, sensor_id, config) {
+            let Value::Object(fields) = sensor_values else {
+                continue;
+            };
+            if !is_sensor_visible(chip_id, sensor_id, None, config) {
                 continue;
             }
 
             if fields.keys().any(|k| k.starts_with("temp")) {
                 if is_drive {
-                    output.hdd_temps.extend(parse_hdd_sensor(chip_id, sensor_id, fields, config));
+                    output
+                        .hdd_temps
+                        .extend(parse_hdd_sensor(chip_id, sensor_id, fields, config));
                 } else {
-                    output.temps.extend(parse_temp_sensor(chip_id, sensor_id, fields, config));
+                    output
+                        .temps
+                        .extend(parse_temp_sensor(chip_id, sensor_id, fields, config));
                 }
             } else if fields.keys().any(|k| k.starts_with("fan")) {
-                output.fans.extend(parse_fan_sensor(chip_id, sensor_id, fields, config));
-            } else if fields.keys().any(|k| k.starts_with("in")) {
-                output.volts.extend(parse_volt_sensor(chip_id, sensor_id, fields, config));
+                if let Some((fan, ch)) = parse_fan_sensor(chip_id, sensor_id, fields, config) {
+                    let idx = output.fans.len();
+                    output.fans.push(fan);
+                    fan_channels.push((idx, chip_id.clone(), ch));
+                }
+            } else if fields.keys().any(|k| k.starts_with("pwm")) {
+                if let Some((ch, pct)) = parse_pwm_field(fields) {
+                    pwm_map.insert((chip_id.clone(), ch), pct);
+                }
+            } else if fields.keys().any(|k| {
+                k.starts_with("in") && k.as_bytes().get(2).is_some_and(u8::is_ascii_digit)
+            }) {
+                output
+                    .volts
+                    .extend(parse_volt_sensor(chip_id, sensor_id, fields, config));
             }
         }
     }
 
-    macro_rules! sort_by_chip {
-        ($v:expr) => {
-            $v.sort_by(|a, b| a.chip_order.cmp(&b.chip_order).then_with(|| a.chip_id.cmp(&b.chip_id)));
-        };
+    for (idx, chip_id, ch) in fan_channels {
+        if let Some(ch) = ch
+            && let Some(&pct) = pwm_map.get(&(chip_id, ch))
+        {
+            output.fans[idx].pwm_pct = Some(pct);
+        }
     }
-    sort_by_chip!(output.temps);
-    sort_by_chip!(output.hdd_temps);
-    sort_by_chip!(output.volts);
-    sort_by_chip!(output.fans);
 
+    sort_sensors_data(&mut output);
     output
 }
 
-fn get_sensors_data_from_command(lm_sensors_config: Option<&str>) -> color_eyre::Result<Value> {
-    let output = match Command::new("sensors")
-        .args(["-c", lm_sensors_config.unwrap_or(NULL_DEVICE), "-j"])
-        .output()
-    {
-        Ok(output) => output,
-        Err(e) => {
-            if e.kind() == ErrorKind::NotFound {
-                bail!("The `sensors` command was not found. Please make sure `lm-sensors` is installed and in your PATH.");
-            } else {
-                return Err(e.into());
-            }
-        }
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "Failed to execute `sensors` command. Exit code: {}. Stderr: {}",
-            output.status,
-            stderr
-        );
-    }
-
-    let stdout = String::from_utf8(output.stdout)?;
-    let data: Value = serde_json::from_str(&stdout)?;
-    Ok(data)
-}
-
-fn get_sensors_data_from_file(path: &str) -> color_eyre::Result<Value> {
+fn get_sensors_data_from_file(path: &str, config: &SmConfig) -> color_eyre::Result<SensorsData> {
     let content = std::fs::read_to_string(path)?;
     let data: Value = serde_json::from_str(&content)?;
-    Ok(data)
+    Ok(parse_sensors_json(&data, config))
 }
 
-pub fn get_data(
-    lm_sensors_config: Option<&str>,
-    lm_sensors_json: Option<&str>,
-    config: &SmConfig,
-) -> color_eyre::Result<SensorsData> {
-    let raw_sensor_data = if let Some(path) = lm_sensors_json {
-        get_sensors_data_from_file(path)?
-    } else {
-        get_sensors_data_from_command(lm_sensors_config)?
-    };
+// ── Native libsensors backend (Linux) ─────────────────────────────────────────
 
-    Ok(parse_sensors_json(&raw_sensor_data, config))
+#[cfg(target_os = "linux")]
+fn read_from_libsensors(
+    lm: &lm_sensors::LMSensors,
+    drive_cache: &mut crate::drive_state::DriveStateCache,
+    config: &SmConfig,
+) -> SensorsData {
+    use lm_sensors::{Value as LmValue, feature::Kind as FeatureKind};
+    use std::collections::HashMap;
+
+    let mut output = SensorsData::default();
+    let mut fan_channels: Vec<(usize, String, Option<u32>)> = Vec::new();
+    let mut pwm_map: HashMap<(String, u32), f64> = HashMap::new();
+
+    for chip in lm.chip_iter(None) {
+        let Ok(chip_id) = chip.name() else { continue };
+        if !is_chip_visible(&chip_id, config) {
+            continue;
+        }
+        let chip_label = get_custom_chip_label(&chip_id, config);
+        let chip_order = get_chip_order(&chip_id);
+        let is_drive = matches!(chip_kind(&chip_id), ChipKind::DriveTemp);
+
+        for feature in chip.feature_iter() {
+            let Some(kind) = feature.kind() else { continue };
+            let raw_name = feature.name().and_then(Result::ok);
+            let label = feature
+                .label()
+                .ok()
+                .or_else(|| raw_name.map(str::to_string))
+                .unwrap_or_default();
+
+            if !is_sensor_visible(&chip_id, &label, raw_name, config) {
+                continue;
+            }
+            let sensor_label = get_custom_sensor_label(&chip_id, &label, raw_name, config);
+
+            match kind {
+                FeatureKind::Temperature if is_drive => {
+                    let mut entry = HddTemp {
+                        chip_id: chip_id.clone(),
+                        chip_label: chip_label.clone(),
+                        sensor_label,
+                        chip_order,
+                        value: None,
+                        high: None,
+                        lowest: None,
+                        highest: None,
+                        power_state: None,
+                    };
+                    for sf in feature.sub_feature_iter() {
+                        match sf.value() {
+                            Ok(LmValue::TemperatureInput(v)) => entry.value = Some(v),
+                            Ok(LmValue::TemperatureMaximum(v)) if v <= DRIVE_TEMP_MAX_CAP => {
+                                entry.high = Some(v);
+                            }
+                            Ok(LmValue::TemperatureLowest(v)) => entry.lowest = Some(v),
+                            Ok(LmValue::TemperatureHighest(v)) => entry.highest = Some(v),
+                            _ => {}
+                        }
+                    }
+                    output.hdd_temps.push(entry);
+                }
+                FeatureKind::Temperature => {
+                    let mut entry = Temp {
+                        chip_id: chip_id.clone(),
+                        chip_label: chip_label.clone(),
+                        sensor_label,
+                        chip_order,
+                        value: None,
+                        high: None,
+                    };
+                    let mut has_any = false;
+                    for sf in feature.sub_feature_iter() {
+                        match sf.value() {
+                            Ok(LmValue::TemperatureInput(v)) => {
+                                entry.value = Some(v);
+                                has_any = true;
+                            }
+                            Ok(LmValue::TemperatureMaximum(v)) => {
+                                entry.high = Some(v);
+                                has_any = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if has_any {
+                        output.temps.push(entry);
+                    }
+                }
+                FeatureKind::Fan => {
+                    let mut entry = FanSpeed {
+                        chip_id: chip_id.clone(),
+                        chip_label: chip_label.clone(),
+                        sensor_label,
+                        chip_order,
+                        value: None,
+                        min: None,
+                        alarm: None,
+                        pwm_pct: None,
+                    };
+                    let mut has_any = false;
+                    for sf in feature.sub_feature_iter() {
+                        match sf.value() {
+                            Ok(LmValue::FanInput(v)) => {
+                                entry.value = Some(v);
+                                has_any = true;
+                            }
+                            Ok(LmValue::FanMinimum(v)) => {
+                                entry.min = Some(v);
+                                has_any = true;
+                            }
+                            Ok(LmValue::FanAlarm(a)) => {
+                                entry.alarm = Some(a);
+                                has_any = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if has_any {
+                        let ch = raw_name.and_then(|n| extract_channel_index(n, "fan"));
+                        let idx = output.fans.len();
+                        output.fans.push(entry);
+                        fan_channels.push((idx, chip_id.clone(), ch));
+                    }
+                }
+                FeatureKind::PulseWidthModulation => {
+                    if let Some(ch) = raw_name.and_then(|n| extract_channel_index(n, "pwm")) {
+                        for sf in feature.sub_feature_iter() {
+                            if let Ok(LmValue::PulseWidthModulationValue(v)) = sf.value() {
+                                pwm_map.insert((chip_id.clone(), ch), v.clamp(0.0, 100.0));
+                                break;
+                            }
+                        }
+                    }
+                }
+                FeatureKind::Voltage => {
+                    let mut entry = Voltage {
+                        chip_id: chip_id.clone(),
+                        chip_label: chip_label.clone(),
+                        sensor_label,
+                        chip_order,
+                        value: None,
+                        min: None,
+                        max: None,
+                    };
+                    let mut has_any = false;
+                    for sf in feature.sub_feature_iter() {
+                        match sf.value() {
+                            Ok(LmValue::VoltageInput(v)) => {
+                                entry.value = Some(v);
+                                has_any = true;
+                            }
+                            Ok(LmValue::VoltageMinimum(v)) => {
+                                entry.min = Some(v);
+                                has_any = true;
+                            }
+                            Ok(LmValue::VoltageMaximum(v)) => {
+                                entry.max = Some(v);
+                                has_any = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if has_any {
+                        output.volts.push(entry);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (idx, chip_id, ch) in fan_channels {
+        if let Some(ch) = ch
+            && let Some(&pct) = pwm_map.get(&(chip_id, ch))
+        {
+            output.fans[idx].pwm_pct = Some(pct);
+        }
+    }
+
+    sort_sensors_data(&mut output);
+    populate_drive_power_states(&mut output.hdd_temps, drive_cache, config);
+    output
+}
+
+#[cfg(target_os = "linux")]
+fn populate_drive_power_states(
+    hdd_temps: &mut [HddTemp],
+    drive_cache: &mut crate::drive_state::DriveStateCache,
+    config: &SmConfig,
+) {
+    use std::collections::HashMap;
+
+    let mut per_tick: HashMap<String, Option<DrivePowerState>> = HashMap::new();
+    for hdd in hdd_temps {
+        let state = *per_tick.entry(hdd.chip_id.clone()).or_insert_with(|| {
+            let configured_device = config
+                .sensors
+                .get(&hdd.chip_id)
+                .and_then(|c| c.get("device"))
+                .map(String::as_str);
+            drive_cache.query(&hdd.chip_id, configured_device)
+        });
+        hdd.power_state = state;
+    }
+}
+
+// ── Public reader API ─────────────────────────────────────────────────────────
+
+enum ReaderBackend {
+    JsonFile(String),
+    #[cfg(target_os = "linux")]
+    LibSensors {
+        lm: lm_sensors::LMSensors,
+        drive_cache: crate::drive_state::DriveStateCache,
+    },
+}
+
+pub struct SensorsReader {
+    backend: ReaderBackend,
+}
+
+impl SensorsReader {
+    pub fn new(
+        lm_sensors_config: Option<&str>,
+        lm_sensors_json: Option<&str>,
+    ) -> color_eyre::Result<Self> {
+        if let Some(path) = lm_sensors_json {
+            return Ok(Self {
+                backend: ReaderBackend::JsonFile(path.to_string()),
+            });
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut init = lm_sensors::Initializer::default();
+            if let Some(cfg_path) = lm_sensors_config {
+                init = init.config_path(cfg_path);
+            }
+            let lm = init.initialize()?;
+            Ok(Self {
+                backend: ReaderBackend::LibSensors {
+                    lm,
+                    drive_cache: crate::drive_state::DriveStateCache::default(),
+                },
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = lm_sensors_config;
+            color_eyre::eyre::bail!(
+                "Direct libsensors reading is only supported on Linux. Pass --lm-sensors-json (-j) to load a JSON fixture."
+            );
+        }
+    }
+
+    pub fn read(&mut self, config: &SmConfig) -> color_eyre::Result<SensorsData> {
+        match &mut self.backend {
+            ReaderBackend::JsonFile(path) => get_sensors_data_from_file(path, config),
+            #[cfg(target_os = "linux")]
+            ReaderBackend::LibSensors { lm, drive_cache } => {
+                Ok(read_from_libsensors(lm, drive_cache, config))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn parses_all_sensor_categories_and_sorts_by_chip_order() {
+        let raw = json!({
+            "it8613-isa-0a30": {
+                "temp1": { "temp1_input": 42.0, "temp1_max": 90.0 },
+                "fan2": { "fan2_input": 1200.0, "fan2_min": 300.0, "fan2_alarm": 0.0 },
+                "fan3": { "fan3_input": 0.0, "fan3_min": 100.0, "fan3_alarm": 1.0 },
+                "pwm2": { "pwm2": 63.5, "pwm2_freq": 23437.0, "pwm2_enable": 2.0 },
+                "in0": { "in0_input": 3.31, "in0_min": 3.13, "in0_max": 3.47 },
+                "intrusion0": { "intrusion0_alarm": 1.0 }
+            },
+            "acpitz-acpi-0": {
+                "temp1": { "temp1_input": 28.0 }
+            },
+            "nvme-pci-0300": {
+                "Composite": { "temp1_input": 39.0, "temp1_max": 84.0 },
+                "Sensor 1": { "temp2_input": 52.0, "temp2_max": 65261.85 }
+            },
+            "drivetemp-scsi-0-0": {
+                "temp1": {
+                    "temp1_input": 31.0,
+                    "temp1_max": 55.0,
+                    "temp1_lowest": 24.0,
+                    "temp1_highest": 35.0
+                }
+            },
+            "coretemp-isa-0000": {
+                "Package id 0": { "temp1_input": 48.0, "temp1_max": 105.0 }
+            }
+        });
+
+        let data = parse_sensors_json(&raw, &SmConfig::default());
+
+        // Temperatures sorted: coretemp (1) -> acpitz (3) -> it8613 (MAX)
+        assert_eq!(data.temps.len(), 3);
+        assert_eq!(data.temps[0].chip_id, "coretemp-isa-0000");
+        assert_eq!(data.temps[1].chip_id, "acpitz-acpi-0");
+        assert_eq!(data.temps[2].chip_id, "it8613-isa-0a30");
+
+        // Drives: drivetemp + nvme (2 sensors), unrealistic max > 150 capped to None
+        assert_eq!(data.hdd_temps.len(), 3);
+        assert_eq!(data.hdd_temps[0].chip_id, "drivetemp-scsi-0-0");
+        assert_eq!(data.hdd_temps[0].lowest, Some(24.0));
+        assert_eq!(data.hdd_temps[0].highest, Some(35.0));
+        let nvme_sensor1 = data
+            .hdd_temps
+            .iter()
+            .find(|t| t.sensor_label == "Sensor 1")
+            .unwrap();
+        assert_eq!(nvme_sensor1.high, None);
+
+        // Fans: alarm bool and matching PWM channel parsed properly
+        assert_eq!(data.fans.len(), 2);
+        let fan2 = data.fans.iter().find(|f| f.sensor_label == "fan2").unwrap();
+        assert_eq!(fan2.pwm_pct, Some(63.5));
+        let fan3 = data.fans.iter().find(|f| f.sensor_label == "fan3").unwrap();
+        assert_eq!(fan3.alarm, Some(true));
+        assert_eq!(fan3.pwm_pct, None);
+
+        // Voltages: intrusion0 must NOT be included
+        assert_eq!(data.volts.len(), 1);
+        assert_eq!(data.volts[0].sensor_label, "in0");
+    }
+
+    #[test]
+    fn respects_visibility_hidden_sensors_and_custom_labels() {
+        let raw = json!({
+            "hidden-chip-0": {
+                "temp1": { "temp1_input": 50.0 }
+            },
+            "coretemp-isa-0000": {
+                "Package id 0": { "temp1_input": 45.0, "temp1_max": 100.0 },
+                "Core 0": { "temp2_input": 40.0, "temp2_max": 100.0 }
+            }
+        });
+
+        let mut cfg = SmConfig::default();
+        cfg.sensors.insert(
+            "hidden-chip-0".into(),
+            HashMap::from([("visible".into(), "false".into())]),
+        );
+        cfg.sensors.insert(
+            "coretemp-isa-0000".into(),
+            HashMap::from([
+                ("label".into(), "CPU".into()),
+                ("hidden_sensoers".into(), "Core 0".into()),
+                ("Package id 0".into(), "Pkg".into()),
+            ]),
+        );
+
+        let data = parse_sensors_json(&raw, &cfg);
+        assert_eq!(data.temps.len(), 1);
+        assert_eq!(data.temps[0].chip_label, "CPU");
+        assert_eq!(data.temps[0].sensor_label, "Pkg");
+    }
+
+    #[test]
+    fn custom_label_and_visibility_match_either_display_label_or_raw_id() {
+        let mut cfg = SmConfig::default();
+        cfg.sensors.insert(
+            "it8613-isa-0a30".into(),
+            HashMap::from([
+                ("in0".into(), "+3.3V Always".into()),
+                ("hidden_sensoers".into(), "temp2,fan3".into()),
+            ]),
+        );
+
+        assert_eq!(
+            get_custom_sensor_label("it8613-isa-0a30", "in0_label", Some("in0"), &cfg),
+            "+3.3V Always"
+        );
+        assert!(!is_sensor_visible(
+            "it8613-isa-0a30",
+            "Chipset",
+            Some("temp2"),
+            &cfg
+        ));
+        assert!(is_sensor_visible(
+            "it8613-isa-0a30",
+            "Board",
+            Some("temp1"),
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn amd_cpu_chips_sort_at_top_like_coretemp() {
+        let raw = json!({
+            "nct6775-isa-0290": {
+                "SYSTIN": { "temp1_input": 35.0 }
+            },
+            "acpitz-acpi-0": {
+                "temp1": { "temp1_input": 30.0 }
+            },
+            "k10temp-pci-00c3": {
+                "Tctl": { "temp1_input": 52.0 }
+            },
+            "zenpower-pci-00c3": {
+                "Tdie": { "temp1_input": 50.0 }
+            }
+        });
+        let data = parse_sensors_json(&raw, &SmConfig::default());
+        assert_eq!(data.temps.len(), 4);
+        assert_eq!(data.temps[0].chip_id, "k10temp-pci-00c3");
+        assert_eq!(data.temps[1].chip_id, "zenpower-pci-00c3");
+        assert_eq!(data.temps[2].chip_id, "acpitz-acpi-0");
+        assert_eq!(data.temps[3].chip_id, "nct6775-isa-0290");
+    }
+
+    #[test]
+    fn json_reader_errors_on_missing_file() {
+        let mut reader =
+            SensorsReader::new(None, Some("/nonexistent/sensors-fixture.json")).unwrap();
+        assert!(reader.read(&SmConfig::default()).is_err());
+    }
 }

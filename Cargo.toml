@@ -9,16 +9,15 @@ opt-level = "z"
 lto = true
 
 [dependencies]
-ratatui = { version = "0.30.1" }
-ratatui-themes = "0.4"
+ratatui = "0.30.2"
+ratatui-themes = { version = "0.4", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 clap = { version = "4.6", features = ["derive"] }
-config = "0.15"
-color-eyre = "0.6"
+config = { version = "0.15", default-features = false, features = ["ini"] }
+anyhow = "1.0"
 crossterm = "0.29"
-time-format = "1.2.2"
-humantime = "2.3.0"
+time-format = "1.2.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

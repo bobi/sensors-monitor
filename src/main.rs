@@ -1,9 +1,14 @@
 use crate::cli::SmArgs;
+use anyhow::Result;
 use clap::Parser;
-use color_eyre::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    execute,
+    style::{Attribute, ResetColor, SetAttribute},
+};
 use ratatui::DefaultTerminal;
 use ratatui_themes::{Theme, ThemeName};
+use std::io;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -17,14 +22,18 @@ mod ui;
 const DEFAULT_THEME: ThemeName = ThemeName::TokyoNight;
 
 fn main() -> Result<()> {
-    color_eyre::install()?;
-
     let args = SmArgs::parse();
     let (config, config_warnings) = config::load_config(&args.config)?;
     let app = App::new(&args, config, config_warnings)?;
 
-    let terminal = ratatui::init();
+    let mut terminal = ratatui::init();
+    // Reset any lingering SGR attributes/colors (e.g. left by btop) before clearing the
+    // alternate screen so Background Color Erase (BCE) clears with the default background.
+    let _ = execute!(io::stdout(), SetAttribute(Attribute::Reset), ResetColor);
+    let _ = terminal.clear();
+
     let res = app.run(terminal);
+    let _ = execute!(io::stdout(), SetAttribute(Attribute::Reset), ResetColor);
     ratatui::restore();
     res
 }

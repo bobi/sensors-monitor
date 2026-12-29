@@ -1,6 +1,7 @@
 use crate::config::SmConfig;
 use crate::drive_state::DrivePowerState;
 use serde_json::{Map, Value};
+use std::time::{Duration, Instant};
 
 // some drives report unrealistically high "max" values that would break the gauge scale
 const DRIVE_TEMP_MAX_CAP: f64 = 150.0;
@@ -400,18 +401,59 @@ fn get_sensors_data_from_file(path: &str, config: &SmConfig) -> anyhow::Result<S
     Ok(parse_sensors_json(&data, config))
 }
 
+// ── SATA drive polling throttle ───────────────────────────────────────────────
+
+/// Caches SATA `drivetemp-*` readings so non-NCQ SMART/ATA commands are not issued on every
+/// fast UI refresh tick (which would repeatedly drain NCQ queues and can interfere with
+/// drive standby timers).
+#[derive(Debug, Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct DriveTempThrottle {
+    cached: Vec<HddTemp>,
+    last_read: Option<Instant>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl DriveTempThrottle {
+    fn should_poll(&self, now: Instant, interval: Duration, force: bool) -> bool {
+        if force || interval.is_zero() {
+            return true;
+        }
+        match self.last_read {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= interval,
+        }
+    }
+
+    fn update(&mut self, now: Instant, entries: Vec<HddTemp>) {
+        self.cached = entries;
+        self.last_read = Some(now);
+    }
+
+    fn cached(&self) -> &[HddTemp] {
+        &self.cached
+    }
+}
+
 // ── Native libsensors backend (Linux) ─────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
 fn read_from_libsensors(
     lm: &lm_sensors::LMSensors,
     drive_cache: &mut crate::drive_state::DriveStateCache,
+    drive_throttle: &mut DriveTempThrottle,
     config: &SmConfig,
+    force_drives: bool,
 ) -> SensorsData {
     use lm_sensors::{Value as LmValue, feature::Kind as FeatureKind, value::Kind as ValueKind};
     use std::collections::HashMap;
 
+    let now = Instant::now();
+    let drive_interval = Duration::from_millis(config.defaults.drive_refresh);
+    let poll_sata_drives = drive_throttle.should_poll(now, drive_interval, force_drives);
+
     let mut output = SensorsData::default();
+    let mut fresh_sata_drives: Vec<HddTemp> = Vec::new();
     let mut fan_channels: Vec<(usize, String, Option<u32>)> = Vec::new();
     let mut pwm_map: HashMap<(String, u32), f64> = HashMap::new();
 
@@ -423,6 +465,15 @@ fn read_from_libsensors(
         let chip_label = get_custom_chip_label(&chip_id, config);
         let chip_order = get_chip_order(&chip_id);
         let is_drive = matches!(chip_kind(&chip_id), ChipKind::DriveTemp);
+        let is_sata_drive = chip_id.starts_with("drivetemp-")
+            || config
+                .sensors
+                .get(&chip_id)
+                .is_some_and(|c| c.contains_key("device"));
+
+        if is_sata_drive && !poll_sata_drives {
+            continue;
+        }
 
         let power_state = if is_drive {
             let configured_device = config
@@ -489,7 +540,11 @@ fn read_from_libsensors(
                             _ => {}
                         }
                     }
-                    output.hdd_temps.push(entry);
+                    if is_sata_drive {
+                        fresh_sata_drives.push(entry);
+                    } else {
+                        output.hdd_temps.push(entry);
+                    }
                 }
                 FeatureKind::Temperature => {
                     let mut entry = Temp {
@@ -627,6 +682,15 @@ fn read_from_libsensors(
         }
     }
 
+    if poll_sata_drives {
+        drive_throttle.update(now, fresh_sata_drives.clone());
+        output.hdd_temps.extend(fresh_sata_drives);
+    } else {
+        output
+            .hdd_temps
+            .extend(drive_throttle.cached().iter().cloned());
+    }
+
     sort_sensors_data(&mut output);
     output
 }
@@ -639,6 +703,7 @@ enum ReaderBackend {
     LibSensors {
         lm: lm_sensors::LMSensors,
         drive_cache: crate::drive_state::DriveStateCache,
+        drive_throttle: DriveTempThrottle,
     },
 }
 
@@ -668,6 +733,7 @@ impl SensorsReader {
                 backend: ReaderBackend::LibSensors {
                     lm,
                     drive_cache: crate::drive_state::DriveStateCache::default(),
+                    drive_throttle: DriveTempThrottle::default(),
                 },
             })
         }
@@ -681,13 +747,24 @@ impl SensorsReader {
         }
     }
 
-    pub fn read(&mut self, config: &SmConfig) -> anyhow::Result<SensorsData> {
+    pub fn read(&mut self, config: &SmConfig, force_drives: bool) -> anyhow::Result<SensorsData> {
         match &mut self.backend {
-            ReaderBackend::JsonFile(path) => get_sensors_data_from_file(path, config),
-            #[cfg(target_os = "linux")]
-            ReaderBackend::LibSensors { lm, drive_cache } => {
-                Ok(read_from_libsensors(lm, drive_cache, config))
+            ReaderBackend::JsonFile(path) => {
+                let _ = force_drives;
+                get_sensors_data_from_file(path, config)
             }
+            #[cfg(target_os = "linux")]
+            ReaderBackend::LibSensors {
+                lm,
+                drive_cache,
+                drive_throttle,
+            } => Ok(read_from_libsensors(
+                lm,
+                drive_cache,
+                drive_throttle,
+                config,
+                force_drives,
+            )),
         }
     }
 }
@@ -851,6 +928,41 @@ mod tests {
     fn json_reader_errors_on_missing_file() {
         let mut reader =
             SensorsReader::new(None, Some("/nonexistent/sensors-fixture.json")).unwrap();
-        assert!(reader.read(&SmConfig::default()).is_err());
+        assert!(reader.read(&SmConfig::default(), true).is_err());
+    }
+
+    #[test]
+    fn drive_temp_throttle_respects_interval_force_and_zero_disable() {
+        let mut throttle = DriveTempThrottle::default();
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(15);
+
+        // First read always polls
+        assert!(throttle.should_poll(t0, interval, false));
+        throttle.update(
+            t0,
+            vec![HddTemp {
+                chip_id: "drivetemp-scsi-0-0".into(),
+                chip_label: "HDD".into(),
+                sensor_label: String::new(),
+                chip_order: 2,
+                value: Some(28.0),
+                high: Some(55.0),
+                lowest: None,
+                highest: None,
+                power_state: Some(DrivePowerState::Standby),
+            }],
+        );
+        assert_eq!(throttle.cached().len(), 1);
+
+        // Within interval: skip unless forced or interval == 0
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(!throttle.should_poll(t1, interval, false));
+        assert!(throttle.should_poll(t1, interval, true));
+        assert!(throttle.should_poll(t1, Duration::ZERO, false));
+
+        // At/after interval: poll again
+        let t2 = t0 + Duration::from_secs(15);
+        assert!(throttle.should_poll(t2, interval, false));
     }
 }

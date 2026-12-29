@@ -3,11 +3,15 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 pub const DEFAULT_FAN_MAX_RPM: f64 = 2500.0;
+pub const DEFAULT_DRIVE_REFRESH_MS: u64 = 15_000;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct SmConfigDefaults {
     #[serde(default = "default_refresh")]
     pub refresh: u64,
+    #[serde(default = "default_drive_refresh")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub drive_refresh: u64,
     pub lm_sensors_json: Option<String>,
     pub lm_sensors_config: Option<String>,
     pub theme: Option<String>,
@@ -17,6 +21,10 @@ pub struct SmConfigDefaults {
 
 fn default_refresh() -> u64 {
     2000
+}
+
+fn default_drive_refresh() -> u64 {
+    DEFAULT_DRIVE_REFRESH_MS
 }
 
 fn default_fan_max_rpm() -> f64 {
@@ -33,6 +41,7 @@ impl Default for SmConfigDefaults {
     fn default() -> Self {
         Self {
             refresh: default_refresh(),
+            drive_refresh: default_drive_refresh(),
             lm_sensors_json: None,
             lm_sensors_config: None,
             theme: None,
@@ -103,6 +112,7 @@ mod tests {
         let (cfg, warnings) = load_config(path.to_str().unwrap()).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(cfg.defaults.refresh, 2000);
+        assert_eq!(cfg.defaults.drive_refresh, DEFAULT_DRIVE_REFRESH_MS);
         assert!((cfg.defaults.fan_max_rpm - DEFAULT_FAN_MAX_RPM).abs() < f64::EPSILON);
         assert_eq!(cfg.defaults.theme, None);
         assert!(cfg.sensors.is_empty());
@@ -113,7 +123,7 @@ mod tests {
         let path = temp_config_path("valid");
         std::fs::write(
             &path,
-            "[defaults]\nrefresh = 750\nfan_max_rpm = 3000\ntheme = nord\n\n[drivetemp-scsi-0-0]\nlabel = Main HDD\ndevice = /dev/sda\nvisible = true\n",
+            "[defaults]\nrefresh = 750\ndrive_refresh = 30000\nfan_max_rpm = 3000\ntheme = nord\n\n[drivetemp-scsi-0-0]\nlabel = Main HDD\ndevice = /dev/sda\nvisible = true\n",
         )
         .unwrap();
 
@@ -122,6 +132,7 @@ mod tests {
 
         assert!(warnings.is_empty());
         assert_eq!(cfg.defaults.refresh, 750);
+        assert_eq!(cfg.defaults.drive_refresh, 30000);
         assert!((cfg.defaults.fan_max_rpm - 3000.0).abs() < f64::EPSILON);
         assert_eq!(cfg.defaults.theme.as_deref(), Some("nord"));
 
@@ -161,6 +172,7 @@ mod tests {
         let (cfg, warnings) = load_config("sensors-monitor-odroid.conf").unwrap();
         assert!(warnings.is_empty());
         assert_eq!(cfg.defaults.refresh, 1000);
+        assert_eq!(cfg.defaults.drive_refresh, 15_000);
         assert_eq!(cfg.defaults.theme.as_deref(), Some("tokyo-night"));
         assert!((cfg.defaults.fan_max_rpm - 2500.0).abs() < f64::EPSILON);
 

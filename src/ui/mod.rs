@@ -691,7 +691,7 @@ mod tests {
             cfg.defaults.lm_sensors_json.as_deref(),
         )
         .unwrap();
-        let data = reader.read(&cfg).unwrap();
+        let data = reader.read(&cfg, true).unwrap();
         let metrics = MetricsSnapshot::default();
 
         let area = Rect::new(0, 0, 136, 32);

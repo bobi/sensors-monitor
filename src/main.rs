@@ -126,7 +126,7 @@ impl App {
 
         while self.is_running() {
             if self.force_refresh || last_refresh.elapsed() >= self.refresh_rate {
-                match self.reader.read(&self.config) {
+                match self.reader.read(&self.config, self.force_refresh) {
                     Ok(data) => {
                         sensor_data = data;
                         last_error = None;

@@ -58,6 +58,7 @@ The app reads `/etc/sensors-monitor.conf` for customization. Example:
 ```ini
 [defaults]
 refresh = 2000
+drive_refresh = 15000
 theme = tokyo-night
 fan_max_rpm = 2500
 
@@ -72,6 +73,8 @@ label = Seagate ST2000DM008
 ; device = /dev/sda
 ```
 
+- `refresh`: UI & sensor polling interval in milliseconds (default `2000`)
+- `drive_refresh`: Polling interval for SATA `drivetemp-*` drives (temperature + power state) in milliseconds (default `15000`, set `0` to match `refresh`; pressing `r` always refreshes drives immediately)
 - `label`: Custom chip label
 - `visible`: Show/hide chip
 - `hidden_sensoers`: Comma-separated list of sensor IDs to hide
